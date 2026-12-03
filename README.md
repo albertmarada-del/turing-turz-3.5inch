@@ -26,6 +26,7 @@ A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB d
 - Auto-detects display via USB VID/PID
 - Runs as a `systemd` service with auto-restart
 - Gracefully handles USB disconnect/reconnect
+- Developed and verified on **Omarchy (Arch)**; the installer also covers Debian/Ubuntu and Fedora paths
 - **Partial (dirty-rectangle) updates** — only changed regions are transferred, ~17× less data than full frames
 - **Paced loop** (default 0.75 s) — the USB link saturates long before the panel needs it
 
@@ -56,9 +57,14 @@ cd turing-turz-3.5inch
 sudo bash install.sh
 ```
 
-This will:
-1. Install `python3`, `pyserial`, `Pillow` via apt/pip
-2. Create a udev rule (`99-turing-display.rules`) for plug-and-play access
+`install.sh` is distro-aware: it detects `pacman`, `apt-get` or `dnf` and only falls back to `pip`
+when none of them provides the packages. Run it with `DRY_RUN=1` to see what it would do.
+
+It will:
+1. Install the python dependencies — `pyserial`, `Pillow`, `numpy`
+   (Arch: `python-pyserial python-pillow python-numpy`)
+2. Create a udev rule (`99-turing-display.rules`) that hands the panel's tty to the distro's
+   tty group (`uucp` on Arch, `dialout`/`plugdev` on Debian/Ubuntu, `dialout` on Fedora)
 3. Copy `monitor.py` to `/usr/local/bin/turing-display/`
 4. Install the `turing-display.service` systemd unit (enabled, not started)
 
@@ -71,13 +77,16 @@ sudo systemctl start turing-display
 ### Manual install
 
 ```bash
-# Dependencies
-apt install python3 python3-pip python3-serial python3-pil
-# or: pip install pyserial Pillow
+# Dependencies — pick your distro
+sudo pacman -S --needed python python-pyserial python-pillow python-numpy        # Arch / Omarchy / Manjaro
+sudo apt install python3 python3-serial python3-pil python3-numpy               # Debian / Ubuntu
+sudo dnf install python3 python3-pyserial python3-pillow python3-numpy          # Fedora
+# any distro, as a last resort: pip install pyserial Pillow numpy
 
-# Udev rule (optional — allows non-root access)
+# Udev rule (optional — allows non-root access; uucp is the tty group on Arch,
+# dialout/plugdev on Debian/Ubuntu, dialout on Fedora)
 cat > /etc/udev/rules.d/99-turing-display.rules << 'EOF'
-ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5722", MODE="0660", GROUP="plugdev"
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5722", MODE="0660", GROUP="uucp"
 EOF
 udevadm control --reload-rules && udevadm trigger
 
@@ -265,7 +274,8 @@ lsusb | grep 1a86
 If you see `1a86:5722`, check:
 - The udev rule is installed (`/etc/udev/rules.d/99-turing-display.rules`)
 - The device appears as a TTY: `ls /dev/ttyACM*`
-- Your user is in the `plugdev` group (re-login after adding)
+- Your user is in the tty group — `uucp` on Arch, `dialout`/`plugdev` on Debian/Ubuntu (re-login after
+  adding). The systemd service runs as root, so this only matters for manual runs.
 
 ### Panel is black but the service is healthy
 
@@ -292,8 +302,10 @@ The monitor gracefully skips GPU stats when `nvidia-smi` is not available or ret
 ### Permission denied on /dev/ttyACM0
 
 ```bash
+# Arch / Omarchy — the tty group is uucp
+sudo usermod -a -G uucp $USER
+# Debian / Ubuntu / Fedora
 sudo usermod -a -G dialout $USER
-sudo usermod -a -G plugdev $USER
 # Then log out and back in
 ```
 
