@@ -331,4 +331,6 @@ sudo udevadm trigger
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for details.
+
+It is a fork of [faridx82-sys/turing-turz-3.5inch](https://github.com/faridx82-sys/turing-turz-3.5inch). Forks, issues and pull requests are welcome; any redistribution or derivative work has to stay under GPL-3.0.
