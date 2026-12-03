@@ -1,10 +1,29 @@
-# Turing Smart Screen 3.5" USB System Monitor
+# Turing Smart Screen 3.5" USB System Monitor — for Linux
 
-A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB display** (CH552T). Displays real-time CPU, GPU, RAM, disk, network, and disk I/O statistics on a secondary USB screen — no HDMI needed.
+A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB display** (CH552T,
+`1a86:5722`) on **Arch / Omarchy / Manjaro, Debian / Ubuntu and Fedora**. Displays real-time CPU, GPU,
+RAM, disk, network and disk I/O statistics on a secondary USB screen — no HDMI needed.
 
 ![Screen](https://img.shields.io/badge/display-3.5%22%20IPS-blue)
 ![Python](https://img.shields.io/badge/python-3.8%2B-green)
-![License](https://github.com/faridx82-sys/turing-turz-3.5inch/blob/main/LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux-informational)
+![Distros](https://img.shields.io/badge/distros-Arch%20%C2%B7%20Debian%2FUbuntu%20%C2%B7%20Fedora-1793d1)
+![License](https://img.shields.io/badge/license-GPL--3.0-blue)
+
+---
+
+## Supported distributions
+
+| Distribution | Package manager | Packages installed by `install.sh` | Status |
+|--------------|-----------------|-----------------------------------|--------|
+| **Arch / Omarchy / Manjaro** | `pacman` | `python python-pyserial python-pillow python-numpy` | ✅ tested — development platform |
+| **Debian / Ubuntu** | `apt-get` | `python3 python3-serial python3-pil python3-numpy` | ✅ expected to work (the upstream path) |
+| **Fedora** | `dnf` | `python3 python3-pyserial python3-pillow python3-numpy` | ⚠️ installer path provided, untested |
+| anything else | `pip` | `pyserial Pillow numpy` | ⚠️ fallback |
+
+Nothing distro-specific lives in `monitor.py` itself — it only reads `/proc`, `sysfs` and `nvidia-smi`, and
+talks to `/dev/ttyACM*`. The differences are the package names and the name of the tty group (`uucp` on
+Arch, `dialout`/`plugdev` on Debian/Ubuntu, `dialout` on Fedora), both of which `install.sh` detects.
 
 ---
 
@@ -26,7 +45,6 @@ A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB d
 - Auto-detects display via USB VID/PID
 - Runs as a `systemd` service with auto-restart
 - Gracefully handles USB disconnect/reconnect
-- Developed and verified on **Omarchy (Arch)**; the installer also covers Debian/Ubuntu and Fedora paths
 - **Partial (dirty-rectangle) updates** — only changed regions are transferred, ~17× less data than full frames
 - **Paced loop** (default 0.75 s) — the USB link saturates long before the panel needs it
 
