@@ -12,7 +12,7 @@ A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB d
 
 | Metric | Source | Format |
 |--------|--------|--------|
-| **CPU** | `/proc/stat` + `/proc/loadavg` | Usage %, temperature, load average |
+| **CPU** | `/proc/stat`, `/proc/cpuinfo`, `k10temp` | Usage %, temperature, current clock, load average |
 | **GPU** (NVIDIA) | `nvidia-smi` | Utilization %, temperature, VRAM |
 | **RAM** | `/proc/meminfo` | Usage %, used / total GiB |
 | **Disk** | `df -B1 /` | Usage %, used / total GiB |
@@ -26,6 +26,8 @@ A lightweight Python system monitor for the **Turing Smart Screen 3.5" IPS USB d
 - Auto-detects display via USB VID/PID
 - Runs as a `systemd` service with auto-restart
 - Gracefully handles USB disconnect/reconnect
+- **Partial (dirty-rectangle) updates** — only changed regions are transferred, ~17× less data than full frames
+- **Paced loop** (default 0.75 s) — the USB link saturates long before the panel needs it
 
 ---
 
@@ -132,7 +134,7 @@ python3 monitor.py /dev/ttyUSB0
 ├──────────────────────┬───────────────────────────────┤
 │ CPU  93%             │ GPU  45%                      │
 │ ████████████░░░░░░░░░│ ██████░░░░░░░░░░░░░░░░░░░░░░░│  ← Row 1
-│ 45°C  load 2.5 2.0   │ 62°C  VRAM 2048/8192M (25%)  │
+│ 65°C 4.35G load 2.5  │ 62°C  VRAM 2048/8192M (25%)  │
 ├──────────────────────┼───────────────────────────────┤
 │ RAM  68%             │ DISK  52%                     │
 │ ██████████░░░░░░░░░░░│ ███████░░░░░░░░░░░░░░░░░░░░░░│  ← Row 2
@@ -149,6 +151,46 @@ python3 monitor.py /dev/ttyUSB0
 ```
 
 Without NVIDIA GPU detected, the GPU panel shows "NVIDIA driver not found".
+
+---
+
+## Performance
+
+These panels sit on a USB full-speed (12 Mbps) CDC-ACM link that sustains **~120 KB/s** in practice.
+One 480×320 RGB565 frame is 300 KiB, so a naive full-frame loop needs ~2.5 s per frame — measured, not
+estimated: **0.40 fps**. Four changes took it from 0.4 fps to ~12 fps (then paced back to ~2 fps):
+
+1. **No sleeping inside the loop.** Sampling rates by sleeping (`cpu_percent()` slept 0.5 s, network/disk
+   I/O slept 1–2 s between two samples) ate ~90 % of the frame budget. Keep the previous sample and
+   compute the delta over the real frame interval instead.
+2. **Dirty-rectangle updates.** Diff the frame against the previous one, reduce the changed mask to 16 px
+   cells, merge cells into rectangles (row spans), and send each rectangle as `DISPLAY_BITMAP` with
+   `(x0, y0, x1, y1)` plus the cropped RGB565 data. A dashboard typically changes 4–6 % of the screen:
+   ~17 KiB instead of 300 KiB.
+3. **Vectorised RGB565** (`numpy`): `((r>>3)<<11)|((g>>2)<<5)|(b>>3)` → `.astype('<u2').tobytes()`
+   is 45 ms → 1.8 ms and byte-identical. Without numpy the pure-Python loop is used as a fallback.
+4. **Cached stats.** `nvidia-smi`, `df`, `findmnt` and `hostname` are cached (1–5 s TTL) or replaced with
+   kernel sources (`os.uname()`, `/proc/meminfo`).
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `TURZX_INTERVAL` | `0.75` | Target seconds between frames (deadline pacing, no drift) |
+| `TURZX_FULL_FRAME` | unset | `1` disables partial updates — escape hatch for firmware that mishandles them |
+
+```bash
+# e.g. calmer 2 s cadence via a systemd override
+sudo systemctl edit turing-display
+#   [Service]
+#   Environment=TURZX_INTERVAL=2
+```
+
+The loop logs real fps and transfer rate every 30 frames:
+
+```
+[INFO] frame rate: 1.33 fps, sent 18 KiB/s
+```
 
 ---
 
@@ -192,6 +234,13 @@ Byte 9-10:height (big-endian)
 - **Organization:** Left-to-right, top-to-bottom, row-major
 - **Chunking:** Sent in row-strip chunks for flow control
 
+### Partial updates
+
+`DISPLAY_BITMAP` takes the target rectangle in its coordinate header, so a region can be redrawn on its
+own: send `197` with `(x0, y0, x1, y1)` and then the RGB565 data for **that rectangle only** (row-major,
+same as a full frame). This is what makes the panel feel responsive: the host never clocks more than a
+few percent of the screen through a 12 Mbps link.
+
 ---
 
 ## File Reference
@@ -218,13 +267,23 @@ If you see `1a86:5722`, check:
 - The device appears as a TTY: `ls /dev/ttyACM*`
 - Your user is in the `plugdev` group (re-login after adding)
 
+### Panel is black but the service is healthy
+
+An active service with `Connected to /dev/ttyACM0` and no errors is *not* proof the panel is lit — the
+controller accepts frames with its backlight off. In order:
+
+1. Check frames really reach the device: `stat -c '%y' /dev/ttyACM0` should keep advancing.
+2. Ask for `SCREEN_ON` (109) then `BRIGHTNESS` (110). The monitor sends both at every service start.
+3. Re-enumerate the port without touching the cable:
+   `echo 0 > /sys/bus/usb/devices/<port>/authorized; sleep 3; echo 1 > .../authorized`
+4. Still dark → unplug the panel for ~10 s and use a rear port on the board, not a hub. Firmware wedged
+   with the backlight off survives service restarts; only a power cycle fixes it.
+
 ### Garbled / scrambled display
 
-- Try reducing the chunk size in `send_image()` (line 130 of `monitor.py`)
-- Increase the inter-chunk delay (line 134)
-- The CH552T has a small buffer — do not send data faster than ~30 KB/s
+- Set `TURZX_FULL_FRAME=1` to rule partial updates out; if it clears up, report the rectangle bounds
 - Some displays expect BGR byte order in RGB565 — try swapping bytes in `_image_to_rgb565()`
-- Disable hardware flow control (`rtscts=False`)
+- Leave hardware flow control off (`rtscts=False`) — enabling it needs RTS/CTS wired on the panel
 
 ### No NVIDIA GPU stats
 
@@ -266,7 +325,7 @@ sudo udevadm trigger
 - `SystemStats` reads all metrics from `/proc` and `nvidia-smi`
 - `DashboardRenderer` composes a 480×320 image using Pillow
 - `TuringDisplay` handles the USB serial protocol and sends RGB565 frames
-- Main loop samples at ~10s intervals (2s network/IO sampling + render + ~5s actual display update)
+- Main loop runs on a paced deadline (`TURZX_INTERVAL`, default 0.75 s) and sends only dirty rectangles
 
 ---
 

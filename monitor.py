@@ -20,6 +20,11 @@ import serial
 from serial.tools import list_ports
 from PIL import Image, ImageDraw, ImageFont
 
+try:
+    import numpy as np
+except Exception:  # fall back to the pure-python converter
+    np = None
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("turing-display")
 
@@ -127,14 +132,19 @@ class TuringDisplay:
         self.send_command(CMD_DISPLAY_BITMAP, 0, 0, w - 1, h - 1)
         time.sleep(0.01)
         rgb565 = self._image_to_rgb565(img)
-        chunk_size = w * 2 * 8  # 8 rows
+        chunk_size = w * 2 * 16  # 16 rows per write
         for chunk in self._chunked(rgb565, chunk_size):
             self.ser.write(chunk)
-            self.ser.flush()
-            time.sleep(0.001)
+        self.ser.flush()
 
     @staticmethod
     def _image_to_rgb565(img: Image.Image) -> bytes:
+        if np is not None:
+            rgb = np.asarray(img.convert("RGB"), dtype=np.uint16)
+            packed = (((rgb[:, :, 0] >> 3) << 11)
+                      | ((rgb[:, :, 1] >> 2) << 5)
+                      | (rgb[:, :, 2] >> 3))
+            return packed.astype("<u2").tobytes()
         pixels = img.convert("RGB").tobytes()
         result = bytearray(len(pixels) // 3 * 2)
         for i in range(len(pixels) // 3):
@@ -142,6 +152,17 @@ class TuringDisplay:
             val = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
             struct.pack_into("<H", result, i * 2, val)
         return bytes(result)
+
+    def send_region(self, img: Image.Image, x0: int, y0: int, x1: int, y1: int) -> int:
+        """Partial update: only the given rectangle is transferred."""
+        crop = img.crop((x0, y0, x1 + 1, y1 + 1))
+        self.send_command(CMD_DISPLAY_BITMAP, x0, y0, x1, y1)
+        data = self._image_to_rgb565(crop)
+        stride = (x1 - x0 + 1) * 2 * 16
+        for chunk in self._chunked(data, stride):
+            self.ser.write(chunk)
+        self.ser.flush()
+        return len(data)
 
     @staticmethod
     def _chunked(data: bytes, n: int):
@@ -156,12 +177,20 @@ class TuringDisplay:
 
 
 class SystemStats:
+    _host: Optional[str] = None
+    _root_dev_cache: Optional[str] = None
+    _df_cache: tuple = (0.0, (0.0, 1.0, 0.0))
+    _gpu_cache: tuple = (0.0, [])
+    _cpu_prev: Optional[tuple] = None
+
     @staticmethod
     def hostname() -> str:
-        try:
-            return subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
-        except Exception:
-            return "unknown"
+        if SystemStats._host is None:
+            try:
+                SystemStats._host = os.uname().nodename
+            except Exception:
+                SystemStats._host = "server"
+        return SystemStats._host
 
     @staticmethod
     def uptime() -> str:
@@ -182,15 +211,7 @@ class SystemStats:
 
     @staticmethod
     def cpu_percent() -> float:
-        prev_idle = prev_total = 0
-        try:
-            with open("/proc/stat") as f:
-                fields = f.readline().split()
-            prev_idle = int(fields[4])
-            prev_total = sum(int(v) for v in fields[1:])
-        except Exception:
-            return 0.0
-        time.sleep(0.5)
+        # Delta against the previous frame's sample: no blocking sleep.
         try:
             with open("/proc/stat") as f:
                 fields = f.readline().split()
@@ -198,12 +219,33 @@ class SystemStats:
             total = sum(int(v) for v in fields[1:])
         except Exception:
             return 0.0
-        delta_idle = idle - prev_idle
-        delta_total = total - prev_total
+        prev = SystemStats._cpu_prev
+        SystemStats._cpu_prev = (idle, total)
+        if prev is None:
+            return 0.0
+        delta_idle = idle - prev[0]
+        delta_total = total - prev[1]
         return 100.0 * (1.0 - delta_idle / delta_total) if delta_total else 0.0
 
     @staticmethod
     def cpu_temp() -> Optional[float]:
+        # CPU-specific hwmon first: thermal_zone0 on this board is an ACPI zone
+        # that idles at ~16 degC and has nothing to do with the CPU.
+        for base in glob.glob("/sys/class/hwmon/hwmon*"):
+            try:
+                with open(os.path.join(base, "name")) as f:
+                    name = f.read().strip().lower()
+            except Exception:
+                continue
+            if name not in ("k10temp", "zenpower", "coretemp"):
+                continue
+            for pin in ("temp1_input", "temp3_input"):
+                path = os.path.join(base, pin)
+                if os.path.exists(path):
+                    try:
+                        return int(open(path).read().strip()) / 1000
+                    except Exception:
+                        pass
         for p in ["/sys/class/thermal/thermal_zone0/temp",
                    "/sys/class/hwmon/hwmon*/temp1_input"]:
             try:
@@ -213,6 +255,25 @@ class SystemStats:
             except Exception:
                 pass
         return None
+
+    @staticmethod
+    def cpu_freq() -> Optional[float]:
+        """Average current core clock in MHz (0.4 ms: cheaper than a subprocess)."""
+        try:
+            vals = []
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("cpu MHz"):
+                        vals.append(float(line.split(":")[1]))
+            if vals:
+                return sum(vals) / len(vals)
+        except Exception:
+            pass
+        try:
+            with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as f:
+                return int(f.read().strip()) / 1000
+        except Exception:
+            return None
 
     @staticmethod
     def ram() -> tuple:
@@ -231,6 +292,9 @@ class SystemStats:
 
     @staticmethod
     def disk() -> tuple:
+        ts, cached = SystemStats._df_cache
+        if time.monotonic() - ts < 4.0:
+            return cached
         try:
             r = subprocess.run(["df", "-B1", "/"], capture_output=True, text=True)
             lines = r.stdout.strip().split("\n")[1:]
@@ -242,7 +306,9 @@ class SystemStats:
                     used_b = int(parts[2])
                     total_k = total_b / 1024 / 1024
                     used_k = used_b / 1024 / 1024
-            return used_k, total_k, (used_k / total_k) * 100
+            res = (used_k, total_k, (used_k / total_k) * 100)
+            SystemStats._df_cache = (time.monotonic(), res)
+            return res
         except Exception:
             return 0, 1, 0
 
@@ -263,12 +329,15 @@ class SystemStats:
 
     @staticmethod
     def _root_dev() -> str:
+        if SystemStats._root_dev_cache:
+            return SystemStats._root_dev_cache
         try:
             r = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/"],
                                capture_output=True, text=True, timeout=3)
             src = r.stdout.strip()
             kernel = os.path.basename(os.path.realpath(src))
             if kernel and not kernel.startswith("loop"):
+                SystemStats._root_dev_cache = kernel
                 return kernel
         except Exception:
             pass
@@ -292,6 +361,9 @@ class SystemStats:
 
     @staticmethod
     def gpu_stats() -> list:
+        ts, cached = SystemStats._gpu_cache
+        if time.monotonic() - ts < 1.0:
+            return cached
         try:
             r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
                                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
@@ -307,6 +379,7 @@ class SystemStats:
                         "mem_total": int(parts[2]),
                         "temp": int(parts[3]),
                     })
+            SystemStats._gpu_cache = (time.monotonic(), results)
             return results
         except Exception:
             return []
@@ -326,6 +399,7 @@ class DashboardRenderer:
         self.width = width
         self.height = height
         self.font_path = self._find_font()
+        self._prev_io = None
 
     @staticmethod
     def _find_font() -> str:
@@ -369,15 +443,20 @@ class DashboardRenderer:
         disk_used, disk_total, disk_pct = stats.disk()
         load = stats.load_avg()
 
-        rx1, tx1 = stats.net()
-        io1 = stats.disk_io()
-        time.sleep(2)
-        rx2, tx2 = stats.net()
-        io2 = stats.disk_io()
-        rx_rate = (rx2 - rx1) / (2 * 1024)
-        tx_rate = (tx2 - tx1) / (2 * 1024)
-        dr_bytes = (io2[0] - io1[0]) * 512 / 2
-        dw_bytes = (io2[1] - io1[1]) * 512 / 2
+        # Rates come from the previous frame: no sleeping inside the loop.
+        ts_now = time.monotonic()
+        rx_now, tx_now = stats.net()
+        io_now = stats.disk_io()
+        prev = self._prev_io
+        self._prev_io = (ts_now, rx_now, tx_now, io_now)
+        dt = 0.0 if prev is None else max(ts_now - prev[0], 0.001)
+        if prev is not None:
+            rx_rate = (rx_now - prev[1]) / dt / 1024
+            tx_rate = (tx_now - prev[2]) / dt / 1024
+            dr_bytes = (io_now[0] - prev[3][0]) * 512 / dt
+            dw_bytes = (io_now[1] - prev[3][1]) * 512 / dt
+        else:
+            rx_rate = tx_rate = dr_bytes = dw_bytes = 0.0
 
         def fmt_speed(kbps):
             if kbps >= 1024 * 1024:
@@ -406,9 +485,13 @@ class DashboardRenderer:
         r = [38, 100, 162, 220]
 
         # Row 1: CPU + GPU
-        row(r[0], "CPU", cpu_pct,
-            f"{cpu_temp:.0f}°C  load {load}" if cpu_temp else f"load {load}",
-            0, (60, 180, 120))
+        freq = stats.cpu_freq()
+        if freq:
+            freq_str = f"{freq / 1000:.2f}G" if freq >= 1000 else f"{freq:.0f}M"
+        else:
+            freq_str = "?"
+        cpu_detail = f"{cpu_temp:.0f}°C  {freq_str}  load {load}" if cpu_temp else f"{freq_str}  load {load}"
+        row(r[0], "CPU", cpu_pct, cpu_detail, 0, (60, 180, 120))
         if gpus:
             g = gpus[0]
             mem_pct = (g["mem_used"] / max(g["mem_total"], 1)) * 100
@@ -447,7 +530,7 @@ class DashboardRenderer:
         draw.text((16, ny + 6), "NETWORK", fill=(255, 255, 255), font=font_md)
         draw.text((16, ny + 26), f"▼ {fmt_speed(rx_rate)}/s", fill=(60, 200, 100), font=font_md)
         draw.text((COL + 16, ny + 26), f"▲ {fmt_speed(tx_rate)}/s", fill=(100, 180, 255), font=font_md)
-        draw.text((W - 16, ny + 6), f"rcvd {fmt_speed(rx1/1024)}", fill=(100, 120, 140), font=font_sm, anchor="ra")
+        draw.text((W - 16, ny + 6), f"rcvd {fmt_speed(rx_now/1024)}", fill=(100, 120, 140), font=font_sm, anchor="ra")
 
         # Bottom bar
         now = time.strftime("%H:%M:%S")
@@ -463,6 +546,59 @@ class DashboardRenderer:
         draw.rounded_rectangle([x, y, x + fill_w, y + h], radius=3, fill=color_fg)
 
 
+def dirty_rects(prev: Image.Image, cur: Image.Image, cell: int = 16, max_ratio: float = 0.45):
+    """Rectangles covering the pixels that changed between two frames.
+
+    None  -> caller should send the whole frame
+    []    -> nothing changed
+    """
+    if np is None:
+        return None
+    a = np.asarray(prev.convert("RGB"))
+    b = np.asarray(cur.convert("RGB"))
+    mask = np.any(a != b, axis=2)
+    if not mask.any():
+        return []
+    H, W = mask.shape
+    gy, gx = (H + cell - 1) // cell, (W + cell - 1) // cell
+    padded = np.zeros((gy * cell, gx * cell), dtype=bool)
+    padded[:H, :W] = mask
+    cells = padded.reshape(gy, cell, gx, cell).any(axis=(1, 3))
+    if cells.mean() > max_ratio:
+        return [(0, 0, W - 1, H - 1)]
+
+    rects = []
+    open_spans = {}
+    for r in range(gy):
+        row = cells[r]
+        spans, c = [], 0
+        while c < gx:
+            if row[c]:
+                start = c
+                while c + 1 < gx and row[c + 1]:
+                    c += 1
+                spans.append((start, c))
+            c += 1
+        nxt = {s: open_spans.get(s, r) for s in spans}
+        for s, start in open_spans.items():
+            if s not in nxt:
+                rects.append((s[0] * cell, start * cell,
+                              min(W, (s[1] + 1) * cell) - 1, min(H, r * cell) - 1))
+        open_spans = nxt
+    for s, start in open_spans.items():
+        rects.append((s[0] * cell, start * cell,
+                      min(W, (s[1] + 1) * cell) - 1, H - 1))
+    if not rects:
+        return [(0, 0, W - 1, H - 1)]
+    if len(rects) > 10:
+        x0 = min(r[0] for r in rects); y0 = min(r[1] for r in rects)
+        x1 = max(r[2] for r in rects); y1 = max(r[3] for r in rects)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 0.6 * W * H:
+            return [(0, 0, W - 1, H - 1)]
+        return [(x0, y0, x1, y1)]
+    return rects
+
+
 def main():
     port = sys.argv[1] if len(sys.argv) > 1 else "AUTO"
     renderer = DashboardRenderer(width=DISPLAY_HEIGHT, height=DISPLAY_WIDTH)
@@ -472,16 +608,52 @@ def main():
             with TuringDisplay(port) as display:
                 display.set_orientation(ORIENTATION_LANDSCAPE)
                 time.sleep(0.5)
+                display.send_command(CMD_SCREEN_ON)
+                time.sleep(0.2)
                 display.set_brightness(60)
                 time.sleep(0.3)
                 display.send_command(CMD_CLEAR)
                 time.sleep(0.3)
 
                 log.info("Starting system monitor loop...")
+                # TURZX_FULL_FRAME=1 disables partial updates (escape hatch)
+                partial = os.environ.get("TURZX_FULL_FRAME") != "1"
+                log.info(f"partial updates: {'on' if partial else 'off (full frames)'}")
+                try:
+                    interval = float(os.environ.get("TURZX_INTERVAL", "0.75"))
+                except ValueError:
+                    interval = 0.5
+                interval = max(interval, 0.05)
+                log.info(f"target interval: {interval:.2f}s")
+                frames = 0
+                sent = 0
+                fps_t0 = time.monotonic()
+                next_t = time.monotonic()
+                prev_img = None
                 while True:
                     stats = SystemStats()
                     img = renderer.render(stats)
-                    display.send_image(img)
+                    if prev_img is None or not partial:
+                        display.send_image(img)
+                        sent += img.size[0] * img.size[1] * 2
+                    else:
+                        rects = dirty_rects(prev_img, img)
+                        for (x0, y0, x1, y1) in rects or []:
+                            sent += display.send_region(img, x0, y0, x1, y1)
+                    prev_img = img
+                    frames += 1
+                    if frames % 30 == 0:
+                        elapsed = time.monotonic() - fps_t0
+                        log.info(f"frame rate: {frames / elapsed:.2f} fps, "
+                                 f"sent {sent / elapsed / 1024:.0f} KiB/s")
+                        frames, sent, fps_t0 = 0, 0, time.monotonic()
+                    # pace the loop: the USB link is saturated well before 10 fps
+                    next_t += interval
+                    delay = next_t - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                    else:
+                        next_t = time.monotonic()
         except serial.SerialException as e:
             log.error(f"Serial error: {e}. Reconnecting in 10s...")
         except Exception as e:
