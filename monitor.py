@@ -601,6 +601,11 @@ def dirty_rects(prev: Image.Image, cur: Image.Image, cell: int = 16, max_ratio: 
 
 def main():
     port = sys.argv[1] if len(sys.argv) > 1 else "AUTO"
+    # TURZX_BRIGHTNESS=0..100 (100 = max brightness). Was hard-coded 60; user asked for half.
+    try:
+        brightness = max(0, min(100, int(os.environ.get("TURZX_BRIGHTNESS", "30"))))
+    except ValueError:
+        brightness = 30
     renderer = DashboardRenderer(width=DISPLAY_HEIGHT, height=DISPLAY_WIDTH)
 
     while True:
@@ -610,12 +615,13 @@ def main():
                 time.sleep(0.5)
                 display.send_command(CMD_SCREEN_ON)
                 time.sleep(0.2)
-                display.set_brightness(60)
+                display.set_brightness(brightness)
                 time.sleep(0.3)
                 display.send_command(CMD_CLEAR)
                 time.sleep(0.3)
 
                 log.info("Starting system monitor loop...")
+                log.info(f"brightness: {brightness}%")
                 # TURZX_FULL_FRAME=1 disables partial updates (escape hatch)
                 partial = os.environ.get("TURZX_FULL_FRAME") != "1"
                 log.info(f"partial updates: {'on' if partial else 'off (full frames)'}")
