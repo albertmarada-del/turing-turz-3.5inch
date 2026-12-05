@@ -204,6 +204,7 @@ estimated: **0.40 fps**. Four changes took it from 0.4 fps to ~12 fps (then pace
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `TURZX_INTERVAL` | `0.75` | Target seconds between frames (deadline pacing, no drift) |
+| `TURZX_BRIGHTNESS` | `30` | Backlight, `0`–`100` (`100` = maximum). Lower is easier on the eyes at night |
 | `TURZX_FULL_FRAME` | unset | `1` disables partial updates — escape hatch for firmware that mishandles them |
 
 ```bash
